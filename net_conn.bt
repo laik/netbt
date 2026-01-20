@@ -1,0 +1,134 @@
+#!/usr/bin/env bpftrace
+
+/*
+ * net_conn.bt - Real-time network connection dashboard
+ * Usage: sudo bpftrace net_conn.bt <PID>
+ */
+
+BEGIN
+{
+    printf("\033[2J\033[H");  // Clear screen
+    printf("=== Network Connection Dashboard (PID: %d) ===\n", $1);
+    printf("Started: ");
+    time("%H:%M:%S\n");
+}
+
+// TCP connect - new connections
+kprobe:tcp_v4_connect
+/pid == $1/
+{
+    $sk = (struct sock *)arg0;
+    $sa = (uint8 *)arg1;
+    $dport = bswap(*(uint16 *)($sa + 2));
+    $daddr = ntop(*(uint32 *)($sa + 4));
+    $saddr = ntop($sk->__sk_common.skc_rcv_saddr);
+    
+    @tcp_conn[$saddr, $daddr, $dport] = count();
+}
+
+// TCP send - activity on established connections
+kprobe:tcp_sendmsg
+/pid == $1/
+{
+    $sk = (struct sock *)arg0;
+    $dport = bswap($sk->__sk_common.skc_dport);
+    $saddr = ntop($sk->__sk_common.skc_rcv_saddr);
+    $daddr = ntop($sk->__sk_common.skc_daddr);
+    
+    @tcp_out[$saddr, $daddr, $dport] = count();
+}
+
+// TCP receive - activity on established connections  
+kprobe:tcp_recvmsg
+/pid == $1/
+{
+    $sk = (struct sock *)arg0;
+    $lport = $sk->__sk_common.skc_num;
+    $saddr = ntop($sk->__sk_common.skc_rcv_saddr);
+    $raddr = ntop($sk->__sk_common.skc_daddr);
+    
+    @tcp_in[$saddr, $lport, $raddr] = count();
+}
+
+// TCP accept - incoming connections
+kretprobe:inet_csk_accept
+/retval != 0 && pid == $1/
+{
+    $sk = (struct sock *)retval;
+    $lport = $sk->__sk_common.skc_num;
+    $laddr = ntop($sk->__sk_common.skc_rcv_saddr);
+    $raddr = ntop($sk->__sk_common.skc_daddr);
+    
+    @tcp_accept[$laddr, $lport, $raddr] = count();
+}
+
+// UDP send
+kprobe:udp_sendmsg
+/pid == $1/
+{
+    $sk = (struct sock *)arg0;
+    $dport = bswap($sk->__sk_common.skc_dport);
+    
+    if ($dport != 0) {
+        $saddr = ntop($sk->__sk_common.skc_rcv_saddr);
+        $daddr = ntop($sk->__sk_common.skc_daddr);
+        @udp_out[$saddr, $daddr, $dport] = count();
+    }
+}
+
+// UDP receive
+kprobe:udp_recvmsg
+/pid == $1/
+{
+    $sk = (struct sock *)arg0;
+    $lport = $sk->__sk_common.skc_num;
+    $laddr = ntop($sk->__sk_common.skc_rcv_saddr);
+    
+    @udp_in[$laddr, $lport] = count();
+}
+
+
+// Dashboard refresh every 2 seconds
+interval:s:1
+{
+    printf("\033[2J\033[H");  // Clear screen
+    time("%H:%M:%S ");
+    printf("| Network Dashboard (PID: %d)\n", $1);
+    printf("════════════════════════════════════════════════════════════════════════════\n");
+    
+    printf("\n\033[1;32m▶ TCP CONNECT (new connections)\033[0m\n");
+    printf("────────────────────────────────────────────────────────────────────────────\n");
+    print(@tcp_conn);
+    
+    printf("\n\033[1;32m▶ TCP SEND (SRC → DST:PORT)\033[0m\n");
+    printf("────────────────────────────────────────────────────────────────────────────\n");
+    print(@tcp_out);
+    
+    printf("\n\033[1;34m◀ TCP RECV (LOCAL:PORT ← REMOTE)\033[0m\n");
+    printf("────────────────────────────────────────────────────────────────────────────\n");
+    print(@tcp_in);
+    
+    printf("\n\033[1;34m◀ TCP ACCEPT (incoming connections)\033[0m\n");
+    printf("────────────────────────────────────────────────────────────────────────────\n");
+    print(@tcp_accept);
+    
+    printf("\n\033[1;33m▶ UDP OUT (SRC → DST:PORT)\033[0m\n");
+    printf("────────────────────────────────────────────────────────────────────────────\n");
+    print(@udp_out);
+    
+    printf("\n\033[1;36m◀ UDP IN (LOCAL:PORT)\033[0m\n");
+    printf("────────────────────────────────────────────────────────────────────────────\n");
+    print(@udp_in);
+    
+    printf("\n════════════════════════════════════════════════════════════════════════════\n");
+}
+
+END
+{
+    clear(@tcp_conn);
+    clear(@tcp_out);
+    clear(@tcp_in);
+    clear(@tcp_accept);
+    clear(@udp_out);
+    clear(@udp_in);
+}
